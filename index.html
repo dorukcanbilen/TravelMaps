@@ -98,6 +98,19 @@
       font-size: 12px;
     }
 
+    #data-io {
+      display: flex;
+      gap: 6px;
+      border-top: 1px solid #eee;
+      padding-top: 6px;
+    }
+    #data-io button {
+      flex: 1;
+      font-size: 11px;
+      padding: 4px 6px;
+      cursor: pointer;
+    }
+
     /* Styling for the "add a place" and "edit a place" forms in popups */
     #add-place-form label,
     .edit-place-form label {
@@ -213,6 +226,14 @@
           <option value="all">All</option>
         </select>
       </label>
+    </div>
+
+    <!-- Your data only lives in this browser's storage — these move it
+         to/from another browser or device (e.g. local file -> GitHub Pages). -->
+    <div id="data-io">
+      <button id="export-btn" type="button">Export data</button>
+      <button id="import-btn" type="button">Import data</button>
+      <input type="file" id="import-file-input" accept="application/json" style="display:none">
     </div>
   </div>
 
@@ -998,6 +1019,105 @@
 
     statusFilter.addEventListener('change', applyFilters);
     categoryFilter.addEventListener('change', applyFilters);
+
+    // ============================================================
+    // Export / Import: everything is saved in THIS browser's storage only,
+    // so this is how you move your data to another browser or device —
+    // e.g. export it here while testing the file locally, then import that
+    // same file on your live GitHub Pages site so it shows the same pins
+    // and visited areas.
+    // ============================================================
+    const exportBtn = document.getElementById('export-btn');
+    const importBtn = document.getElementById('import-btn');
+    const importFileInput = document.getElementById('import-file-input');
+
+    exportBtn.addEventListener('click', function() {
+      // The replacer strips out "marker"/"layer" — Leaflet map objects,
+      // not plain data — same as savePlaces()/saveVisitedAreas() do.
+      const exportData = {
+        places: JSON.parse(JSON.stringify(places, function(key, value) {
+          return key === 'marker' ? undefined : value;
+        })),
+        visitedAreas: JSON.parse(JSON.stringify(visitedAreas, function(key, value) {
+          return key === 'layer' ? undefined : value;
+        }))
+      };
+
+      const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'my-places-map-export.json';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    });
+
+    importBtn.addEventListener('click', function() {
+      importFileInput.click();
+    });
+
+    importFileInput.addEventListener('change', function(evt) {
+      const file = evt.target.files[0];
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = function() {
+        try {
+          const data = JSON.parse(reader.result);
+          const result = importData(data);
+          alert(
+            `Imported ${result.placesAdded} place(s) and ${result.areasAdded} visited area(s).\n` +
+            `(${result.placesSkipped} place(s) and ${result.areasSkipped} area(s) were already here and skipped.)`
+          );
+        } catch (e) {
+          console.error('Import failed:', e);
+          alert('Could not read that file — make sure it\'s a JSON file exported from this app.');
+        }
+      };
+      reader.readAsText(file);
+      importFileInput.value = ''; // reset so re-importing the same file still fires 'change'
+    });
+
+    // Merges imported places/visited areas into what's already here.
+    // Skips anything that already exists: places are matched by id, visited
+    // areas by placeId (falling back to name) — the same rule used to stop
+    // you from marking the same region as visited twice.
+    function importData(data) {
+      let placesAdded = 0, placesSkipped = 0, areasAdded = 0, areasSkipped = 0;
+
+      (data.places || []).forEach(function(place) {
+        const alreadyHere = places.some(function(p) { return p.id === place.id; });
+        if (alreadyHere) { placesSkipped++; return; }
+        places.push(place);
+        addMarkerForPlace(place);
+        placesAdded++;
+      });
+
+      (data.visitedAreas || []).forEach(function(area) {
+        const alreadyHere = visitedAreas.some(function(a) {
+          if (area.placeId && a.placeId) return a.placeId === area.placeId;
+          return a.name === area.name;
+        });
+        if (alreadyHere) { areasSkipped++; return; }
+        visitedAreas.push(area);
+        addVisitedAreaLayer(area);
+        areasAdded++;
+      });
+
+      if (placesAdded > 0) {
+        savePlaces();
+        refreshCategoryFilterOptions();
+        applyFilters();
+      }
+      if (areasAdded > 0) {
+        saveVisitedAreas();
+        updateZoomBasedAreaDisplay();
+      }
+
+      return { placesAdded: placesAdded, placesSkipped: placesSkipped, areasAdded: areasAdded, areasSkipped: areasSkipped };
+    }
 
     // Main interaction: clicking anywhere on the map opens a popup
     // with the form above, positioned right at the spot you clicked.

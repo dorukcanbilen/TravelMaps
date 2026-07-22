@@ -32,6 +32,10 @@ A personal, single-file web app for pinning places on a map with my own notes (r
 6. Deploy to GitHub Pages (free static hosting) for a public URL.
 7. (Optional) Swap localStorage for a free Supabase backend for cross-device sync.
 
+## Moving data between browsers/devices
+
+Since everything lives in `localStorage`, it's stuck in whichever single browser/origin you used (and note: `file://` pages have their own unreliable storage rules separate from `http(s)://` pages, so the local file and the deployed site never share data automatically). The toolbar's "Export data" / "Import data" buttons are the manual workaround: Export downloads a JSON file with your current `places` + `visitedAreas`; Import reads that file back in and merges it into whatever's already there, skipping anything that already exists (matched by id for places, by `placeId`/name for visited areas) — so it's safe to import the same file more than once.
+
 ## Important gotcha already fixed — don't reintroduce it
 
 Leaflet's vector layers (`circleMarker`, etc.) bubble mouse events to the map by default (`bubblingMouseEvents: true`), and buttons inside a popup can still cause the *map's* click handler to fire after the popup's own content is swapped out (e.g. clicking "Edit" was replacing the edit form with a blank "add place" form, because by the time the map's click handler ran, the button it was checking had already been removed from the DOM).
