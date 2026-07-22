@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>My Places Map</title>
+
+  <!-- Leaflet's stylesheet — needed for the map to look/behave right -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+  />
+
+  <style>
+    /* Reset default page margins so the map can fill the whole screen */
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+    }
+
+    /* The map needs an explicit height to render — 100% of the full viewport height */
+    #map {
+      width: 100%;
+      height: 100vh;
+    }
+
+    /* The floating panel top-left of the screen: hint text, search box, filters */
+    #toolbar {
+      position: absolute;
+      top: 10px;
+      left: 50px;
+      z-index: 1000; /* sits above the map tiles */
+      background: white;
+      padding: 8px 12px;
+      border-radius: 4px;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+      font-family: sans-serif;
+      font-size: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-width: 320px;
+    }
+
+    #search-form {
+      display: flex;
+      gap: 4px;
+    }
+    #search-form input {
+      flex: 1;
+      font-size: 13px;
+      padding: 3px 6px;
+      box-sizing: border-box;
+    }
+    #search-form button {
+      padding: 3px 8px;
+      cursor: pointer;
+    }
+
+    /* The dropdown list of matching addresses/places under the search box */
+    #search-results {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      max-height: 160px;
+      overflow-y: auto;
+    }
+    #search-results:empty {
+      display: none; /* don't show an empty box when there are no results */
+    }
+    #search-results li {
+      padding: 4px 6px;
+      cursor: pointer;
+      border-top: 1px solid #eee;
+      font-size: 12px;
+      line-height: 1.3;
+    }
+    #search-results li:first-child {
+      border-top: none;
+    }
+    #search-results li:hover {
+      background: #f0f0f0;
+    }
+
+    #filter-bar {
+      display: flex;
+      gap: 10px;
+    }
+    #filter-bar label {
+      display: flex;
+      flex-direction: column;
+      font-size: 11px;
+      gap: 2px;
+      color: #555;
+    }
+    #filter-bar select {
+      font-size: 12px;
+    }
+
+    /* Styling for the "add a place" and "edit a place" forms in popups */
+    #add-place-form label,
+    .edit-place-form label {
+      display: block;
+      font-size: 12px;
+      font-family: sans-serif;
+      margin-bottom: 6px;
+    }
+    #add-place-form input,
+    #add-place-form select,
+    #add-place-form textarea,
+    .edit-place-form input,
+    .edit-place-form select,
+    .edit-place-form textarea {
+      width: 100%;
+      box-sizing: border-box;
+      font-size: 13px;
+      margin-top: 2px;
+    }
+    #add-place-form button,
+    .edit-place-form button {
+      margin-top: 4px;
+      padding: 4px 10px;
+      cursor: pointer;
+    }
+
+    /* Edit/Delete buttons shown on an existing place's popup */
+    .place-popup {
+      font-family: sans-serif;
+      font-size: 13px;
+    }
+    .place-popup .popup-edit-btn,
+    .place-popup .popup-delete-btn {
+      margin-top: 8px;
+      margin-right: 6px;
+      padding: 3px 10px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Floating panel: instructions, address search, and filters.
+       This is a SIBLING of #map (not nested inside it), so clicks in here
+       never bubble through Leaflet's own click handling on the map. -->
+  <div id="toolbar">
+    <div id="hint">Click anywhere on the map to add a place</div>
+
+    <form id="search-form">
+      <input type="text" id="search-input" placeholder="Search an address or place...">
+      <button type="submit">Search</button>
+    </form>
+    <!-- Filled in with clickable matches after a search; empty (and hidden) otherwise -->
+    <ul id="search-results"></ul>
+
+    <div id="filter-bar">
+      <label>Status
+        <select id="status-filter">
+          <option value="all">All</option>
+          <option value="want-to-go">Want to go</option>
+          <option value="been">Been there</option>
+          <option value="favorite">Favorite</option>
+        </select>
+      </label>
+      <label>Category
+        <select id="category-filter">
+          <option value="all">All</option>
+        </select>
+      </label>
+    </div>
+  </div>
+
+  <!-- This empty div is where Leaflet will draw the map -->
+  <div id="map"></div>
+
+  <!-- Leaflet's JavaScript library -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <script>
+    // ---- CONFIG: change these two numbers to center the map on your own city ----
+    // Format is [latitude, longitude]. Example below is New York City.
+    // To find your own city's coordinates, search "[city name] latitude longitude".
+    const DEFAULT_CENTER = [40.7128, -74.0060];
+    const DEFAULT_ZOOM = 12; // higher number = more zoomed in (try 10-14)
+    const MAX_ZOOM = 19; // OpenStreetMap's tiles don't get any more detailed than this
+    const SEARCH_RESULT_ZOOM = 16; // how close to zoom in after picking a search result
+
+    // Create the map, attach it to the <div id="map"> above
+    const map = L.map('map').setView(DEFAULT_CENTER, DEFAULT_ZOOM);
+
+    // Add the actual map imagery (tiles) from OpenStreetMap — free, no API key needed.
+    // The {s}/{z}/{x}/{y} parts are filled in automatically by Leaflet as you pan/zoom.
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: MAX_ZOOM,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+    }).addTo(map);
+
+    // ============================================================
+    // PHASE 2: click the map to drop a pin with notes
+    // (Nothing is saved to disk yet — that's Phase 3. For now,
+    // "places" just lives in memory and disappears on refresh.)
+    // ============================================================
+
+    // This array holds every place you've added. It starts empty, then
+    // gets filled in by loadPlaces() below if you have saved data already.
+    const places = [];
+
+    // The key localStorage uses to store your data in this browser.
+    const STORAGE_KEY = 'myPlacesMapData';
+
+    // Saves the current "places" array into the browser's localStorage,
+    // so it's still there next time you open this page (same browser, same device).
+    function savePlaces() {
+      // The "marker" property holds a Leaflet map object, not plain data —
+      // this replacer function tells JSON.stringify to skip it.
+      const json = JSON.stringify(places, (key, value) => (key === 'marker' ? undefined : value));
+      localStorage.setItem(STORAGE_KEY, json);
+    }
+
+    // Reads any previously saved places out of localStorage and puts them
+    // back on the map. Runs once when the page first loads.
+    function loadPlaces() {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (!saved) return; // nothing saved yet — that's fine, just start empty
+
+      try {
+        const loadedPlaces = JSON.parse(saved);
+        loadedPlaces.forEach(function(place) {
+          places.push(place);
+          addMarkerForPlace(place);
+        });
+      } catch (e) {
+        console.error('Could not load saved places from localStorage:', e);
+      }
+    }
+
+    // Give each category a color so pins are easy to tell apart at a glance.
+    // Unrecognized/blank categories just fall back to gray.
+    function categoryColor(category) {
+      const colors = {
+        restaurant: '#e67e22', // orange
+        cafe: '#8e5b3f',       // brown
+        shop: '#3498db',       // blue
+        viewpoint: '#2ecc71',  // green
+        bar: '#9b59b6'         // purple
+      };
+      return colors[(category || '').toLowerCase()] || '#7f8c8d'; // gray default
+    }
+
+    // Turns any user-typed text safely into HTML (prevents broken/garbled popups
+    // if someone's notes happen to include characters like < or &)
+    function escapeHtml(str) {
+      const div = document.createElement('div');
+      div.textContent = str || '';
+      return div.innerHTML;
+    }
+
+    // The HTML for an existing place's popup: its details plus Edit/Delete buttons.
+    function buildPlacePopupHtml(place) {
+      return `
+        <div class="place-popup">
+          <strong>${escapeHtml(place.name)}</strong><br>
+          <em>${escapeHtml(place.category || 'uncategorized')} · ${escapeHtml(place.status)}</em>
+          ${place.notes ? '<br>' + escapeHtml(place.notes).replace(/\n/g, '<br>') : ''}
+          <div>
+            <button class="popup-edit-btn">Edit</button>
+            <button class="popup-delete-btn">Delete</button>
+          </div>
+        </div>
+      `;
+    }
+
+    // The HTML for editing an existing place — same fields as the "add" form,
+    // pre-filled with the place's current values.
+    function buildEditFormHtml(place) {
+      return `
+        <form class="edit-place-form">
+          <label>Name
+            <input type="text" name="name" required value="${escapeHtml(place.name)}">
+          </label>
+          <label>Category
+            <input type="text" name="category" value="${escapeHtml(place.category)}">
+          </label>
+          <label>Status
+            <select name="status">
+              <option value="want-to-go" ${place.status === 'want-to-go' ? 'selected' : ''}>Want to go</option>
+              <option value="been" ${place.status === 'been' ? 'selected' : ''}>Been there</option>
+              <option value="favorite" ${place.status === 'favorite' ? 'selected' : ''}>Favorite</option>
+            </select>
+          </label>
+          <label>Notes
+            <textarea name="notes" rows="3">${escapeHtml(place.notes)}</textarea>
+          </label>
+          <button type="submit">Save changes</button>
+        </form>
+      `;
+    }
+
+    // Draws a colored circle marker on the map for one saved place,
+    // with a popup that shows its details, and lets you edit or delete it.
+    function addMarkerForPlace(place) {
+      const marker = L.circleMarker([place.lat, place.lng], {
+        radius: 9,
+        color: '#222',              // outline color
+        weight: 1,
+        fillColor: categoryColor(place.category),
+        fillOpacity: 0.9,
+        bubblingMouseEvents: false  // stop clicks on this marker from also counting as a map click
+      }).addTo(map);
+
+      marker.bindPopup(buildPlacePopupHtml(place));
+
+      // Shows the normal "view" popup (details + Edit/Delete buttons) and wires up those buttons.
+      // Re-run any time we need to reset the popup back to this state (including after saving an edit).
+      function showViewMode(popup, popupEl) {
+        popup.setContent(buildPlacePopupHtml(place));
+
+        popupEl.querySelector('.popup-edit-btn').addEventListener('click', function(evt) {
+          // Stop this click from bubbling up to the map BEFORE we swap the popup's
+          // content below. Otherwise, by the time the map's own click handler runs,
+          // this button has already been removed from the page (replaced by the edit
+          // form), which breaks the map's own "was this click inside a popup?" check
+          // and makes it think you clicked the bare map — opening a second, blank
+          // "add a new place" form on top of the one you just opened.
+          evt.stopPropagation();
+          showEditMode(popup, popupEl);
+        });
+
+        popupEl.querySelector('.popup-delete-btn').addEventListener('click', function(evt) {
+          evt.stopPropagation(); // same reason as the Edit button above
+          if (!confirm(`Delete "${place.name}"? This can't be undone.`)) return;
+          map.removeLayer(marker);
+          const idx = places.findIndex(function(p) { return p.id === place.id; });
+          if (idx !== -1) places.splice(idx, 1);
+          savePlaces();
+          refreshCategoryFilterOptions(); // that category might no longer be in use
+          map.closePopup();
+        });
+      }
+
+      // Swaps the popup content to an editable form, and saves changes back to
+      // the place object (and the marker's color) when that form is submitted.
+      function showEditMode(popup, popupEl) {
+        popup.setContent(buildEditFormHtml(place));
+
+        popupEl.querySelector('.edit-place-form').addEventListener('submit', function(evt) {
+          evt.preventDefault();
+          evt.stopPropagation(); // same reason as the Edit/Delete buttons above
+          const data = new FormData(evt.target);
+
+          place.name = data.get('name').trim();
+          place.category = data.get('category').trim();
+          place.status = data.get('status');
+          place.notes = data.get('notes').trim();
+
+          marker.setStyle({ fillColor: categoryColor(place.category) });
+          savePlaces();
+          refreshCategoryFilterOptions(); // category may have changed to something new
+          applyFilters(); // hide this pin if it no longer matches the current filters
+          showViewMode(popup, popupEl); // go back to the view, now showing the updated info
+        });
+      }
+
+      // Every time this marker's popup is opened, reset it to view mode.
+      // (Re-querying/re-attaching listeners here avoids relying on DOM elements
+      // that may have been replaced by a previous edit.)
+      marker.on('popupopen', function(e) {
+        showViewMode(e.popup, e.popup.getElement());
+      });
+
+      place.marker = marker;
+    }
+
+    // The HTML for the little form that pops up when you click the map
+    function buildAddPlaceFormHtml() {
+      return `
+        <form id="add-place-form">
+          <label>Name
+            <input type="text" name="name" required autofocus>
+          </label>
+          <label>Category
+            <input type="text" name="category" placeholder="restaurant, cafe, shop, viewpoint...">
+          </label>
+          <label>Status
+            <select name="status">
+              <option value="want-to-go">Want to go</option>
+              <option value="been">Been there</option>
+              <option value="favorite">Favorite</option>
+            </select>
+          </label>
+          <label>Notes
+            <textarea name="notes" rows="3" placeholder="What do you want to remember about this place?"></textarea>
+          </label>
+          <button type="submit">Save place</button>
+        </form>
+      `;
+    }
+
+    // ============================================================
+    // PHASE 5a: address search (Nominatim — OpenStreetMap's free
+    // geocoding service, no API key needed)
+    // ============================================================
+    const searchForm = document.getElementById('search-form');
+    const searchInput = document.getElementById('search-input');
+    const searchResultsEl = document.getElementById('search-results');
+
+    searchForm.addEventListener('submit', function(evt) {
+      evt.preventDefault();
+      const query = searchInput.value.trim();
+      if (!query) return;
+
+      const searchBtn = searchForm.querySelector('button');
+      const originalLabel = searchBtn.textContent;
+      searchBtn.textContent = 'Searching…';
+      searchBtn.disabled = true;
+      searchResultsEl.innerHTML = ''; // clear any previous results while this search runs
+
+      // limit=5 asks Nominatim for up to 5 matches instead of just the best one,
+      // so we can show them as a list and let you pick the right one.
+      // Nominatim asks that you not hammer it with requests — totally fine for
+      // a personal tool where a person is manually typing and hitting search.
+      const url = 'https://nominatim.openstreetmap.org/search?format=json&limit=5&q='
+        + encodeURIComponent(query);
+
+      fetch(url)
+        .then(function(response) { return response.json(); })
+        .then(function(results) {
+          if (!results || results.length === 0) {
+            alert('Could not find "' + query + '". Try adding a city or country name.');
+            return;
+          }
+          showSearchResults(results);
+        })
+        .catch(function(err) {
+          console.error('Address search failed:', err);
+          alert('Search failed — check your internet connection and try again.');
+        })
+        .finally(function() {
+          searchBtn.textContent = originalLabel;
+          searchBtn.disabled = false;
+        });
+    });
+
+    // Renders the matching places as a clickable list under the search box.
+    // Clicking one recenters the map there and clears the list.
+    function showSearchResults(results) {
+      searchResultsEl.innerHTML = '';
+      results.forEach(function(result) {
+        const item = document.createElement('li');
+        item.textContent = result.display_name;
+        item.addEventListener('click', function() {
+          // Zoom in close enough that the picked location is easy to see,
+          // without being so tight you lose surrounding context.
+          map.setView([parseFloat(result.lat), parseFloat(result.lon)], SEARCH_RESULT_ZOOM);
+          searchInput.value = result.display_name;
+          searchResultsEl.innerHTML = ''; // clear the list now that one's picked
+        });
+        searchResultsEl.appendChild(item);
+      });
+    }
+
+    // Clear the stale results list as soon as you start typing a new search
+    searchInput.addEventListener('input', function() {
+      searchResultsEl.innerHTML = '';
+    });
+
+    // ============================================================
+    // PHASE 5b: filter pins by category/status
+    // ============================================================
+    const statusFilter = document.getElementById('status-filter');
+    const categoryFilter = document.getElementById('category-filter');
+
+    // Rebuilds the Category dropdown's options from whatever categories are
+    // actually in use right now, so it always matches your real data instead
+    // of a fixed list. Call this any time a place is added, edited, or deleted.
+    function refreshCategoryFilterOptions() {
+      const previousSelection = categoryFilter.value;
+
+      const categoriesInUse = new Set();
+      places.forEach(function(place) {
+        if (place.category) categoriesInUse.add(place.category);
+      });
+
+      categoryFilter.innerHTML = '<option value="all">All</option>';
+      Array.from(categoriesInUse).sort().forEach(function(category) {
+        const option = document.createElement('option');
+        option.value = category;
+        option.textContent = category;
+        categoryFilter.appendChild(option);
+      });
+
+      // Keep whatever was selected before, as long as it's still a real option
+      // (e.g. it wasn't the only place using that category and got deleted)
+      const stillValid = Array.from(categoryFilter.options).some(function(opt) {
+        return opt.value === previousSelection;
+      });
+      categoryFilter.value = stillValid ? previousSelection : 'all';
+    }
+
+    // Shows or hides each place's marker based on the current filter selections.
+    // Call this any time the filters change, or the set of places changes.
+    function applyFilters() {
+      const statusValue = statusFilter.value;
+      const categoryValue = categoryFilter.value;
+
+      places.forEach(function(place) {
+        const matchesStatus = statusValue === 'all' || place.status === statusValue;
+        const matchesCategory = categoryValue === 'all' || place.category === categoryValue;
+        const shouldShow = matchesStatus && matchesCategory;
+
+        if (shouldShow && !map.hasLayer(place.marker)) {
+          place.marker.addTo(map);
+        } else if (!shouldShow && map.hasLayer(place.marker)) {
+          map.removeLayer(place.marker);
+        }
+      });
+    }
+
+    statusFilter.addEventListener('change', applyFilters);
+    categoryFilter.addEventListener('change', applyFilters);
+
+    // Main interaction: clicking anywhere on the map opens a popup
+    // with the form above, positioned right at the spot you clicked.
+    map.on('click', function(e) {
+      // Safety net: ignore clicks that actually originated from inside an existing
+      // place's popup (e.g. clicking its Edit/Delete buttons). Without this, a click
+      // meant for a button could also register as "add a new place here" and open
+      // a second, blank form on top of the one you were using.
+      if (e.originalEvent && e.originalEvent.target.closest('.leaflet-popup')) {
+        return;
+      }
+
+      const popup = L.popup({ maxWidth: 260, closeOnClick: false })
+        .setLatLng(e.latlng)
+        .setContent(buildAddPlaceFormHtml())
+        .openOn(map);
+
+      // openOn() is synchronous, so the form is already in the page by now —
+      // we can grab it and listen for its submit event right away.
+      const form = document.getElementById('add-place-form');
+
+      form.addEventListener('submit', function(evt) {
+        evt.preventDefault(); // stop the page from reloading (the default form behavior)
+        evt.stopPropagation();
+
+        const data = new FormData(form);
+        const place = {
+          id: Date.now().toString(), // good enough unique id for a personal project
+          name: data.get('name').trim(),
+          category: data.get('category').trim(),
+          status: data.get('status'),
+          notes: data.get('notes').trim(),
+          lat: e.latlng.lat,
+          lng: e.latlng.lng,
+          dateAdded: new Date().toISOString().slice(0, 10)
+        };
+
+        places.push(place);
+        addMarkerForPlace(place);
+        savePlaces(); // persist immediately so a refresh (or crash) doesn't lose it
+        refreshCategoryFilterOptions(); // the new place might introduce a brand-new category
+        applyFilters(); // respect the current filters (e.g. don't show it if filtered out)
+        map.closePopup();
+      });
+    });
+
+    // Load any places saved from a previous visit, right when the page opens.
+    loadPlaces();
+    refreshCategoryFilterOptions();
+    applyFilters();
+  </script>
+
+</body>
+</html>
