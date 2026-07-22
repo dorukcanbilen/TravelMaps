@@ -136,6 +136,45 @@
       padding: 3px 10px;
       cursor: pointer;
     }
+
+    /* Popup for a visited area (city/town/country) — just a name + Remove button */
+    .area-popup {
+      font-family: sans-serif;
+      font-size: 13px;
+    }
+    .area-popup .area-remove-btn {
+      margin-top: 8px;
+      padding: 3px 10px;
+      cursor: pointer;
+    }
+
+    /* The "Mark as visited" confirmation bar shown after picking an area result */
+    #area-confirm {
+      display: none; /* toggled to flex in JS when a boundary result is picked */
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: #eefaf0;
+      border: 1px solid #bfe8c8;
+      border-radius: 4px;
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+    #area-confirm-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #mark-visited-btn {
+      flex-shrink: 0;
+      padding: 3px 8px;
+      cursor: pointer;
+    }
+
+    /* Leaflet popups default to a fairly narrow width — keep them from feeling cramped */
+    .leaflet-popup-content-wrapper {
+      min-width: 280px;
+    }
   </style>
 </head>
 <body>
@@ -152,6 +191,13 @@
     </form>
     <!-- Filled in with clickable matches after a search; empty (and hidden) otherwise -->
     <ul id="search-results"></ul>
+
+    <!-- Shown only when the currently-previewed search result is an area
+         (city/town/country) with a real boundary, so you can confirm it. -->
+    <div id="area-confirm">
+      <span id="area-confirm-name"></span>
+      <button id="mark-visited-btn" type="button">Mark as visited</button>
+    </div>
 
     <div id="filter-bar">
       <label>Status
@@ -181,7 +227,7 @@
     // Format is [latitude, longitude]. Example below is New York City.
     // To find your own city's coordinates, search "[city name] latitude longitude".
     const DEFAULT_CENTER = [40.7128, -74.0060];
-    const DEFAULT_ZOOM = 12; // higher number = more zoomed in (try 10-14)
+    const DEFAULT_ZOOM = 4; // starts zoomed out at the country-aggregation view (see AREA_AGGREGATION_ZOOM)
     const MAX_ZOOM = 19; // OpenStreetMap's tiles don't get any more detailed than this
     const SEARCH_RESULT_ZOOM = 16; // how close to zoom in after picking a search result
 
@@ -194,6 +240,28 @@
       maxZoom: MAX_ZOOM,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
     }).addTo(map);
+
+    // ============================================================
+    // Shared Nominatim request queue. Several features hit Nominatim's free
+    // API (address search, country boundary lookups, backfilling old visited
+    // areas) — if those all fired independently, a page load could burst
+    // several requests at once, which looks like abuse to Nominatim and can
+    // get this browser temporarily rate-limited (breaking even a simple,
+    // manual search). Routing every request through this queue guarantees
+    // at most ~1 request/second total, no matter which feature asked for it.
+    // ============================================================
+    let nominatimQueue = Promise.resolve();
+    function queuedFetch(url) {
+      const result = nominatimQueue.then(function() {
+        return fetch(url);
+      });
+      // Wait ~1.1s after this one settles (success or failure) before the
+      // next queued request is allowed to go out.
+      nominatimQueue = result.catch(function() {}).then(function() {
+        return new Promise(function(resolve) { setTimeout(resolve, 1100); });
+      });
+      return result;
+    }
 
     // ============================================================
     // PHASE 2: click the map to drop a pin with notes
@@ -232,6 +300,113 @@
       } catch (e) {
         console.error('Could not load saved places from localStorage:', e);
       }
+    }
+
+    // ============================================================
+    // Visited areas: cities/towns/countries you've marked as visited,
+    // shown as shaded boundary shapes — separate from the coordinate
+    // pins above. Populated via the "Mark as visited" button (see the
+    // address search section further down).
+    // ============================================================
+
+    // This array holds every visited area. Filled in by loadVisitedAreas()
+    // below if you have saved data already.
+    const visitedAreas = [];
+
+    // Its own separate localStorage key/slot from the coordinate places above.
+    const AREAS_STORAGE_KEY = 'myVisitedAreasData';
+
+    function saveVisitedAreas() {
+      // The "layer" property holds a Leaflet map object, not plain data —
+      // this replacer function tells JSON.stringify to skip it (same idea
+      // as the "marker" property on coordinate places).
+      const json = JSON.stringify(visitedAreas, (key, value) => (key === 'layer' ? undefined : value));
+      localStorage.setItem(AREAS_STORAGE_KEY, json);
+    }
+
+    function loadVisitedAreas() {
+      const saved = localStorage.getItem(AREAS_STORAGE_KEY);
+      if (!saved) return;
+
+      try {
+        const loadedAreas = JSON.parse(saved);
+        loadedAreas.forEach(function(area) {
+          visitedAreas.push(area);
+          addVisitedAreaLayer(area);
+        });
+      } catch (e) {
+        console.error('Could not load saved visited areas from localStorage:', e);
+      }
+    }
+
+    // One-time cleanup: removes duplicate visited areas — e.g. the same
+    // region marked as visited more than once before that was blocked,
+    // which stacked identical semi-transparent shapes on top of each
+    // other and made them look darker and darker. Keeps the first (oldest)
+    // copy of each region and deletes the rest, both from the map and from
+    // what gets saved. Matches by place_id where available, falling back
+    // to matching by name for areas saved before place_id was tracked.
+    function removeDuplicateVisitedAreas() {
+      const seenKeys = new Set();
+      const deduped = [];
+      let removedCount = 0;
+
+      visitedAreas.forEach(function(area) {
+        const key = area.placeId ? ('id:' + area.placeId) : ('name:' + area.name);
+        if (seenKeys.has(key)) {
+          if (area.layer) map.removeLayer(area.layer);
+          removedCount++;
+        } else {
+          seenKeys.add(key);
+          deduped.push(area);
+        }
+      });
+
+      if (removedCount > 0) {
+        visitedAreas.length = 0;
+        deduped.forEach(function(area) { visitedAreas.push(area); });
+        saveVisitedAreas();
+        console.log('Removed', removedCount, 'duplicate visited area(s).');
+      }
+    }
+
+    // Draws a permanent, green-shaded boundary shape on the map for one
+    // visited area, with a popup that lets you remove it.
+    function addVisitedAreaLayer(area) {
+      const layer = L.geoJSON(area.geojson, {
+        style: {
+          color: '#2f855a',
+          weight: 2,
+          fillColor: '#2f855a',
+          fillOpacity: 0.15,
+          bubblingMouseEvents: false // same reason as pins: don't also count as a map click
+        }
+      }).addTo(map);
+
+      layer.bindPopup(`
+        <div class="area-popup">
+          <strong>${escapeHtml(area.name)}</strong>
+          <div><button class="area-remove-btn">Remove</button></div>
+        </div>
+      `);
+
+      layer.on('popupopen', function(e) {
+        const popupEl = e.popup.getElement();
+        popupEl.querySelector('.area-remove-btn').addEventListener('click', function(evt) {
+          // Stop this click from bubbling up to the map — same fix as the
+          // pin popups above (see CLAUDE.md for the full explanation).
+          evt.stopPropagation();
+          if (!confirm(`Remove "${area.name}" from your visited areas?`)) return;
+          map.removeLayer(layer);
+          const idx = visitedAreas.findIndex(function(a) { return a.id === area.id; });
+          if (idx !== -1) visitedAreas.splice(idx, 1);
+          saveVisitedAreas();
+          updateZoomBasedAreaDisplay(); // that country might no longer have any visited areas
+          map.closePopup();
+        });
+      });
+
+      area.layer = layer;
     }
 
     // Give each category a color so pins are easy to tell apart at a glance.
@@ -417,12 +592,19 @@
 
       // limit=5 asks Nominatim for up to 5 matches instead of just the best one,
       // so we can show them as a list and let you pick the right one.
+      // polygon_geojson=1 asks it to also include the place's actual boundary
+      // shape (for cities, neighborhoods, countries, etc.) when one exists —
+      // plain street addresses usually won't have one, and that's fine.
+      // addressdetails=1 asks it to break the address into parts (city,
+      // country, country code, etc.) so we know which country an area
+      // belongs to — used later to group visited areas by country when
+      // zoomed out (see the "Country-level aggregation" section below).
       // Nominatim asks that you not hammer it with requests — totally fine for
       // a personal tool where a person is manually typing and hitting search.
-      const url = 'https://nominatim.openstreetmap.org/search?format=json&limit=5&q='
+      const url = 'https://nominatim.openstreetmap.org/search?format=json&limit=5&polygon_geojson=1&addressdetails=1&q='
         + encodeURIComponent(query);
 
-      fetch(url)
+      queuedFetch(url)
         .then(function(response) { return response.json(); })
         .then(function(results) {
           if (!results || results.length === 0) {
@@ -449,9 +631,7 @@
         const item = document.createElement('li');
         item.textContent = result.display_name;
         item.addEventListener('click', function() {
-          // Zoom in close enough that the picked location is easy to see,
-          // without being so tight you lose surrounding context.
-          map.setView([parseFloat(result.lat), parseFloat(result.lon)], SEARCH_RESULT_ZOOM);
+          selectSearchResult(result);
           searchInput.value = result.display_name;
           searchResultsEl.innerHTML = ''; // clear the list now that one's picked
         });
@@ -459,10 +639,310 @@
       });
     }
 
-    // Clear the stale results list as soon as you start typing a new search
+    // Keeps track of the boundary shape currently drawn on the map (if any),
+    // so we can remove it before drawing the next search result's boundary.
+    let searchBoundaryLayer = null;
+
+    // The search result currently being previewed, if it's an area with a
+    // boundary — set when the "Mark as visited" bar is showing, so the
+    // button knows what to save. null whenever that bar is hidden.
+    let pendingAreaResult = null;
+
+    const areaConfirmEl = document.getElementById('area-confirm');
+    const areaConfirmNameEl = document.getElementById('area-confirm-name');
+    const markVisitedBtn = document.getElementById('mark-visited-btn');
+
+    // Moves the map to a chosen search result. If Nominatim gave us the place's
+    // actual boundary shape (cities, neighborhoods, countries usually have one),
+    // draw a preview of it, zoom to fit it, and show a "Mark as visited" button.
+    // Otherwise (e.g. a plain street address) just zoom in on the point — that
+    // kind of result doesn't have an area to mark as visited.
+    function selectSearchResult(result) {
+      if (searchBoundaryLayer) {
+        map.removeLayer(searchBoundaryLayer);
+        searchBoundaryLayer = null;
+      }
+
+      const hasBoundary = result.geojson
+        && (result.geojson.type === 'Polygon' || result.geojson.type === 'MultiPolygon');
+
+      if (hasBoundary) {
+        searchBoundaryLayer = L.geoJSON(result.geojson, {
+          style: {
+            color: '#2b6cb0',
+            weight: 2,
+            fillOpacity: 0.08,
+            bubblingMouseEvents: false
+          }
+        }).addTo(map);
+        map.fitBounds(searchBoundaryLayer.getBounds());
+
+        pendingAreaResult = result;
+        areaConfirmNameEl.textContent = result.display_name;
+        areaConfirmEl.style.display = 'flex';
+      } else {
+        // Zoom in close enough that the picked location is easy to see,
+        // without being so tight you lose surrounding context.
+        map.setView([parseFloat(result.lat), parseFloat(result.lon)], SEARCH_RESULT_ZOOM);
+
+        pendingAreaResult = null;
+        areaConfirmEl.style.display = 'none';
+      }
+    }
+
+    // Checks whether a Nominatim result matches a place already in
+    // visitedAreas. Prefers matching by place_id (a stable Nominatim/OSM
+    // identifier for the exact same real-world feature); falls back to
+    // matching by name for areas saved before place_id was tracked.
+    function findExistingVisitedArea(result) {
+      return visitedAreas.find(function(a) {
+        if (result.place_id && a.placeId) return a.placeId === result.place_id;
+        return a.name === result.display_name;
+      });
+    }
+
+    // Saves the currently-previewed area result as a visited area: replaces
+    // the temporary blue preview shape with a permanent green one, and
+    // persists it to localStorage. Refuses to add it again if it's already
+    // marked as visited — a region can only be marked once (then deleted
+    // and re-marked later if you really want to), so you don't end up with
+    // several overlapping shapes stacking into a darker and darker shade.
+    markVisitedBtn.addEventListener('click', function() {
+      if (!pendingAreaResult) return;
+      const result = pendingAreaResult;
+
+      if (searchBoundaryLayer) {
+        map.removeLayer(searchBoundaryLayer);
+        searchBoundaryLayer = null;
+      }
+
+      if (findExistingVisitedArea(result)) {
+        alert(`"${result.display_name}" is already marked as visited.`);
+        pendingAreaResult = null;
+        areaConfirmEl.style.display = 'none';
+        return;
+      }
+
+      const area = {
+        id: Date.now().toString(),
+        name: result.display_name,
+        type: result.type || result.class || 'area',
+        geojson: result.geojson,
+        // Nominatim's own id for this exact place — the reliable way to
+        // recognize "this is the same region" on a future search.
+        placeId: result.place_id || null,
+        // Which country this area is in, if Nominatim told us (via addressdetails=1) —
+        // used to group visited areas by country when zoomed way out.
+        country: result.address ? result.address.country : null,
+        countryCode: result.address ? result.address.country_code : null,
+        dateAdded: new Date().toISOString().slice(0, 10)
+      };
+
+      visitedAreas.push(area);
+      addVisitedAreaLayer(area);
+      saveVisitedAreas();
+      updateZoomBasedAreaDisplay(); // in case you're already zoomed out past the threshold
+
+      pendingAreaResult = null;
+      areaConfirmEl.style.display = 'none';
+    });
+
+    // Clear the stale results list — and any pending "mark as visited" bar —
+    // as soon as you start typing a new search.
     searchInput.addEventListener('input', function() {
       searchResultsEl.innerHTML = '';
+      pendingAreaResult = null;
+      areaConfirmEl.style.display = 'none';
     });
+
+    // ============================================================
+    // Country-level aggregation: when zoomed out past a certain point,
+    // showing every individual visited city/neighborhood shape gets noisy —
+    // instead, show the whole country shaded in if ANY area inside it has
+    // been marked as visited.
+    // ============================================================
+
+    // At this zoom level or below, group visited areas by country instead
+    // of showing each one individually. Leaflet zoom 4 is roughly "looking
+    // at a continent".
+    const AREA_AGGREGATION_ZOOM = 4;
+
+    // Cache of country-wide boundary layers, keyed by ISO country code
+    // (e.g. "fr", "tr"). Fetched lazily — only the first time a country
+    // is actually needed — and kept in memory only (not localStorage);
+    // it's cheap enough to re-fetch each session and keeps storage simple.
+    // While a fetch is in flight, the value is the string 'loading' so we
+    // don't fire duplicate requests for the same country.
+    const countryLayers = {};
+
+    // Fetches (or reuses) the boundary shape for a whole country and shows
+    // it on the map, shaded the same way as a visited area.
+    function showCountryLayer(countryCode, countryName) {
+      const existing = countryLayers[countryCode];
+      if (existing && existing !== 'loading') {
+        if (!map.hasLayer(existing)) existing.addTo(map);
+        return;
+      }
+      if (existing === 'loading') return; // already fetching, don't double up
+
+      countryLayers[countryCode] = 'loading';
+
+      // Nominatim's own docs warn that the structured "country=" search
+      // parameter is a fuzzy TEXT search term, not a reliable lookup — country
+      // names can differ by language/spelling ("Turkey" vs "Türkiye"), which
+      // silently failed for some countries and not others. "countrycodes" is
+      // documented as a hard filter on the actual ISO code instead, and
+      // "featureType=country" restricts results to the country-level admin
+      // boundary specifically — combining both with the name as the search
+      // text is far more reliable than the name search alone.
+      const url = 'https://nominatim.openstreetmap.org/search?format=json&polygon_geojson=1&limit=1'
+        + '&countrycodes=' + encodeURIComponent(countryCode)
+        + '&featureType=country'
+        + '&q=' + encodeURIComponent(countryName);
+
+      queuedFetch(url)
+        .then(function(response) { return response.json(); })
+        .then(function(results) {
+          if (!results || results.length === 0 || !results[0].geojson) {
+            console.warn('Could not load a boundary for', countryName, '(' + countryCode + ') — will retry next time it\'s needed. Response:', results);
+            delete countryLayers[countryCode];
+            return;
+          }
+          const layer = L.geoJSON(results[0].geojson, {
+            style: {
+              color: '#2f855a',
+              weight: 2,
+              fillColor: '#2f855a',
+              fillOpacity: 0.12,
+              bubblingMouseEvents: false
+            }
+          });
+          layer.bindPopup(`
+            <div class="area-popup">
+              <strong>${escapeHtml(countryName)}</strong><br>
+              <em>Visited (zoomed-out view)</em>
+            </div>
+          `);
+          countryLayers[countryCode] = layer;
+          // Only actually show it if we're still zoomed out enough by the time this arrives
+          if (map.getZoom() <= AREA_AGGREGATION_ZOOM) {
+            layer.addTo(map);
+          }
+        })
+        .catch(function(err) {
+          console.error('Could not load country boundary for', countryName, err);
+          delete countryLayers[countryCode];
+        });
+    }
+
+    // Switches between "show every visited area individually" (normal zoom)
+    // and "show one shape per country that has any visited area" (zoomed out
+    // past AREA_AGGREGATION_ZOOM). Call this whenever the zoom changes, or
+    // whenever a visited area is added/removed.
+    function updateZoomBasedAreaDisplay() {
+      const zoomedOutEnough = map.getZoom() <= AREA_AGGREGATION_ZOOM;
+
+      const countriesInUse = new Set();
+      visitedAreas.forEach(function(area) {
+        if (area.countryCode) countriesInUse.add(area.countryCode);
+      });
+
+      // Show/hide each individual area shape. Areas whose country we don't
+      // know (e.g. saved before this feature existed) always stay visible —
+      // better to show them a little too eagerly than have them vanish.
+      visitedAreas.forEach(function(area) {
+        if (!area.layer) return;
+        const hideForAggregation = zoomedOutEnough && area.countryCode;
+        if (hideForAggregation) {
+          if (map.hasLayer(area.layer)) map.removeLayer(area.layer);
+        } else {
+          if (!map.hasLayer(area.layer)) area.layer.addTo(map);
+        }
+      });
+
+      if (zoomedOutEnough) {
+        countriesInUse.forEach(function(code) {
+          const anyAreaInCountry = visitedAreas.find(function(a) { return a.countryCode === code; });
+          showCountryLayer(code, anyAreaInCountry.country || code);
+        });
+      }
+
+      // Hide any country shape that's no longer relevant (zoomed back in,
+      // or its last visited area in that country was removed).
+      Object.keys(countryLayers).forEach(function(code) {
+        const layer = countryLayers[code];
+        if (layer === 'loading') return;
+        const stillRelevant = zoomedOutEnough && countriesInUse.has(code);
+        if (!stillRelevant && map.hasLayer(layer)) {
+          map.removeLayer(layer);
+        } else if (stillRelevant && !map.hasLayer(layer)) {
+          layer.addTo(map);
+        }
+      });
+    }
+
+    map.on('zoomend', updateZoomBasedAreaDisplay);
+
+    // Picks a point guaranteed to sit exactly ON an area's boundary (a
+    // vertex of its outer ring), rather than the center of its bounding
+    // box. For irregular or multi-part shapes (islands, exclaves, a
+    // country that wraps around a bay, etc.) the bounding-box center can
+    // easily fall outside the actual shape entirely — in the sea, or in a
+    // neighboring country — which is why reverse-geocoding only worked
+    // for some countries and not others. A real vertex is always inside
+    // (or right on the edge of) the correct country.
+    function getRepresentativePoint(geojson) {
+      if (geojson.type === 'Polygon') {
+        const [lng, lat] = geojson.coordinates[0][0];
+        return { lat: lat, lng: lng };
+      }
+      if (geojson.type === 'MultiPolygon') {
+        const [lng, lat] = geojson.coordinates[0][0][0];
+        return { lat: lat, lng: lng };
+      }
+      return null;
+    }
+
+    // One-time migration: visited areas saved before this feature existed
+    // don't know their country yet. Backfill it by reverse-geocoding a
+    // point on each such area's boundary (same country/country_code info
+    // a fresh search would have given us), so country-level aggregation
+    // works for them too. Runs once at startup; areas that already have
+    // country info are left alone. Any area that still fails (e.g. a
+    // temporary network hiccup) simply gets retried the next time the
+    // page loads, since it's only saved once it actually succeeds.
+    function backfillMissingCountryInfo() {
+      const needsBackfill = visitedAreas.filter(function(area) {
+        return !area.countryCode && area.geojson;
+      });
+
+      // queuedFetch() (defined near the top of this script) already spaces
+      // these out to roughly 1/second alongside every other Nominatim
+      // request the app makes — no need to stagger them manually here too.
+      needsBackfill.forEach(function(area) {
+        const point = getRepresentativePoint(area.geojson);
+        if (!point) return;
+
+        const url = 'https://nominatim.openstreetmap.org/reverse?format=json&addressdetails=1&lat='
+          + point.lat + '&lon=' + point.lng;
+
+        queuedFetch(url)
+          .then(function(response) { return response.json(); })
+          .then(function(result) {
+            if (result && result.address && result.address.country_code) {
+              area.country = result.address.country || null;
+              area.countryCode = result.address.country_code;
+              saveVisitedAreas();
+              updateZoomBasedAreaDisplay();
+            } else {
+              console.warn('Backfill got no usable country for', area.name, '— will retry next page load. Response:', result);
+            }
+          })
+          .catch(function(err) {
+            console.error('Could not backfill country info for', area.name, '— will retry next page load.', err);
+          });
+      });
+    }
 
     // ============================================================
     // PHASE 5b: filter pins by category/status
@@ -530,7 +1010,7 @@
         return;
       }
 
-      const popup = L.popup({ maxWidth: 260, closeOnClick: false })
+      const popup = L.popup({ maxWidth: 280, closeOnClick: false })
         .setLatLng(e.latlng)
         .setContent(buildAddPlaceFormHtml())
         .openOn(map);
@@ -564,10 +1044,15 @@
       });
     });
 
-    // Load any places saved from a previous visit, right when the page opens.
+    // Load any places and visited areas saved from a previous visit, right
+    // when the page opens.
     loadPlaces();
+    loadVisitedAreas();
+    removeDuplicateVisitedAreas();
     refreshCategoryFilterOptions();
     applyFilters();
+    updateZoomBasedAreaDisplay();
+    backfillMissingCountryInfo();
   </script>
 
 </body>
